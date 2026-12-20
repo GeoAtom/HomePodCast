@@ -14,10 +14,13 @@
 - **Which speaker is which** — **♪** next to a channel plays a short test sound on that HomePod, before or while streaming.
 - **Latency** — AirPlay needs a buffer. *Auto* keeps it as small as your Wi‑Fi allows, about 150 ms in total: fine for music and video, too slow for games.
 - **Quad** — separate rear channels need a 5.1 or 7.1 Windows output device. With a stereo source the rear speakers repeat the front ones.
-- **PC speakers** keep playing. Turn them down on the device itself: the Windows volume also changes what is streamed.
+- **Play on HomePod only** is on by default. Expand **Settings** and look under **Output** to change it. During streaming, the app lowers application channels on the selected output to near silence. Windows keeps control of the taskbar volume and mute. Your volume keys still adjust the stream.
+- **Restoring local sound** — turn the switch off, stop streaming or quit from the tray. Closing the window keeps streaming. If the app exits unexpectedly, reopen it with the affected players running to restore their channel levels. If your audio driver cannot separate the sound, turn the switch off and lower the physical speaker volume.
+- **Sound Glow** — enable it in the Home app on a compatible HomePod running [software 27.2 or later](https://support.apple.com/en-us/108045). HomePod Cast automatically shares available track information and cover art by default. The speaker controls the light effect. Some players and receivers may not provide or display artwork.
+- **Brief gaps** — Auto filters isolated ping spikes and changes the buffer gradually. To compare against a fixed setting, stop and select 80 ms, or 150 ms on a busy network. More buffer adds delay.
 - **Dropouts** — a HomePod that loses the connection is reconnected on its own while the others keep playing. One that another device has started playing to is left alone until it is free. With *Dropout* switched off in Settings, the stream stops instead when a HomePod is lost.
-- **Closing the window** hides it; the app keeps running, and streaming, as an icon in the notification area. Click the icon to get the window back, right-click it to quit. Starting the app a second time brings up the one that is running.
-- **Settings** — source device, buffer (Auto or fixed), language (中文 / English) and *Startup*, which starts streaming with the last setup when you sign in to Windows, with only the icon showing; it is on unless you switch it off. The window follows the Windows light or dark mode.
+- **Tray** — click the icon for quick settings and choose *Show window* to return. Right-click to quit. Starting a second copy brings back the running one.
+- **Stream when I sign in to Windows** is on by default for new installations. Turn it off under **Settings → Startup**. The app remembers your choice across launches and upgrades. At sign-in it opens in the tray and resumes only when the saved Windows output and every saved speaker match. After changing devices, select them and start streaming once.
 - **Updates** — at launch, and when you click the version in Settings, the app asks GitHub for the latest release. A newer one shows next to the version as an orange arrow: click it and the app downloads that release from GitHub, puts it in its own place and restarts, picking the stream up again. Nothing else is sent.
 - Tested with HomePod mini on Windows 11.
 
@@ -33,16 +36,23 @@
 - **分清每台音箱** — 声道旁的 **♪** 会让那台 HomePod 响一声测试音，串流前、串流中都能用。
 - **延迟** — AirPlay 必须有缓冲。*自动*档会按 Wi‑Fi 状况把它压到最小，总延迟约 150 ms：听音乐、看视频没问题，不适合游戏。
 - **四声道** — 独立的后置声道需要把 Windows 输出设备配置成 5.1 或 7.1。音源是立体声时，后置会重复前置。
-- **电脑音箱**会同时出声。请在设备本身上调小：Windows 音量也会改变串流的音量。
+- **仅 HomePod 播放**默认开启。展开主窗口的**设置**，在**输出**一行切换。串流时，程序会把所选输出设备上各应用的声道音量临时降到接近无声，保留 Windows 主音量和静音状态。音量键仍可调节串流音量。
+- **恢复电脑声音**时，关闭开关、停止串流或从托盘退出即可。关闭窗口会继续串流。若程序异常退出，请先打开受影响的播放器，再重新启动 HomePod Cast 以恢复声道音量。如果驱动不支持声音分离，请关闭开关并调低实体音箱音量。
+- **声音光晕**需要在“家庭”App 中为支持的音箱开启，并使用 [HomePod 软件 27.2 或更高版本](https://support.apple.com/zh-cn/108045)。程序默认自动同步 Windows 播放器提供的曲名、歌手、专辑和封面。灯效由音箱决定，部分播放器和音箱可能不支持。
+- **偶发卡顿**时，自动缓冲会过滤偶发的网络延迟尖峰并逐步调整。若想对比，先停止串流，将缓冲改为固定 80 ms，网络繁忙时可试 150 ms。缓冲越大，播放延迟越高。
 - **断线** — 掉线的 HomePod 会自动重连，其余音箱照常播放。被其他设备占用的音箱不会被抢回来，空闲后才重连。在设置里关掉*断线*后，有音箱掉线时改为直接停止串流。
-- **关闭窗口**只是把它收起来：程序留在任务栏通知区域（托盘）继续运行、继续串流。点图标恢复窗口，右键点图标退出。再次启动程序会直接调出正在运行的那一个。
-- **设置** — 音源设备、缓冲（自动或固定）、语言（中文 / English）和*自启*：登录 Windows 后按上次的配置自动开始串流，只显示托盘图标；默认开启，可以关掉。窗口跟随 Windows 的浅色或深色模式。
+- **托盘**图标单击打开快速设置，可选择“显示窗口”，右键可以退出。再次启动程序会调出正在运行的窗口。
+- **登录 Windows 后自动串流**在首次使用时默认开启。可在**设置 → 自启**中关闭，重启和升级都会保留你的选择。登录后程序在托盘启动，只有上次的音源和每台音箱都匹配时才恢复串流。更换设备后请手动选好并开始一次。
 - **更新** — 启动时、以及点设置里的版本号时，向 GitHub 查询最新版本。有新版时，版本号旁边出现橙色箭头：点一下，程序会从 GitHub 下载新版、替换自己并重新启动，串流也会接着继续。不发送其他任何信息。
 - 已在 Windows 11 上用 HomePod mini 测试。
 
 ---
 
 ## Privacy · 隐私
+
+By default, selected speakers also receive available track information and cover art. The app reads them locally from Windows during streaming. It does not upload them to a lookup service or save them to disk. A prior opt-out is preserved.
+
+默认情况下，所选音箱也会收到可用的曲目信息与封面。程序在串流时从 Windows 本地读取，不会上传到查询服务或写入磁盘。此前手动关闭过封面同步的用户会保留原设置。
 
 HomePod Cast collects nothing and has no account, analytics or telemetry. Your audio goes only to the speakers you pick, on your own network. The only connections it makes beyond that are to GitHub: a request to `api.github.com` at launch, or when you click the version, to look up the latest release, and the download of that release when you choose to update. Like any web request they show GitHub your IP address.
 
@@ -56,6 +66,7 @@ Windows 10/11, Python 3.12.
 
 ```powershell
 pip install -r requirements.txt
+python -m unittest discover -s tests
 python app.py     # run
 .\build.ps1       # build dist\HomePodCast.exe
 ```

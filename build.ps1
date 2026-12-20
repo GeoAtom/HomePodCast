@@ -19,6 +19,7 @@ VSVersionInfo(
 )
 "@ | Set-Content -Encoding ascii $info
 
-pyinstaller --noconfirm --clean --onefile --windowed --name HomePodCast --icon icon.ico `
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name HomePodCast --icon icon.ico `
     --version-file $info `
-    --collect-data soundcard --collect-data customtkinter --collect-submodules pyatv app.py
+    --collect-data soundcard --collect-data customtkinter --collect-submodules pyatv `
+    --collect-data winrt --collect-submodules winrt.windows app.py

@@ -8,6 +8,7 @@ import threading
 # Our own handles to the libraries: the prototypes below are not for everyone
 user32 = ctypes.WinDLL("user32")
 shell32 = ctypes.WinDLL("shell32")
+dwmapi = ctypes.WinDLL("dwmapi")
 kernel32 = ctypes.WinDLL("kernel32")
 
 WINDOW = "HomePodCastTray"  # class of the hidden window that owns the icon
@@ -22,6 +23,10 @@ NIIF_USER = 4
 TPM_RIGHTBUTTON, TPM_RETURNCMD = 0x0002, 0x0100
 IDI_APPLICATION = 32512
 ASFW_ANY = 0xFFFFFFFF
+ABM_GETTASKBARPOS = 5
+ABE_LEFT, ABE_TOP, ABE_RIGHT, ABE_BOTTOM = 0, 1, 2, 3
+MONITOR_DEFAULTTOPRIMARY = 1
+DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND = 33, 2
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC = ctypes.WINFUNCTYPE(
@@ -48,6 +53,21 @@ class NOTIFYICONDATA(ctypes.Structure):
         ("szInfo", wintypes.WCHAR * 256), ("uVersion", wintypes.UINT),
         ("szInfoTitle", wintypes.WCHAR * 64), ("dwInfoFlags", wintypes.DWORD),
         ("guidItem", ctypes.c_byte * 16), ("hBalloonIcon", wintypes.HICON),
+    ]
+
+
+class APPBARDATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("hWnd", wintypes.HWND),
+        ("uCallbackMessage", wintypes.UINT), ("uEdge", wintypes.UINT),
+        ("rc", wintypes.RECT), ("lParam", wintypes.LPARAM),
+    ]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD), ("rcMonitor", wintypes.RECT), ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
     ]
 
 
@@ -102,6 +122,72 @@ declare(
     shell32.Shell_NotifyIconW, wintypes.BOOL, wintypes.DWORD, ctypes.POINTER(NOTIFYICONDATA)
 )
 
+declare(shell32.SHAppBarMessage, ctypes.c_size_t, wintypes.DWORD, ctypes.POINTER(APPBARDATA))
+declare(user32.MonitorFromRect, wintypes.HMONITOR, ctypes.POINTER(wintypes.RECT), wintypes.DWORD)
+declare(user32.GetMonitorInfoW, wintypes.BOOL, wintypes.HMONITOR, ctypes.POINTER(MONITORINFO))
+declare(user32.GetForegroundWindow, wintypes.HWND)
+declare(
+    user32.GetWindowThreadProcessId, wintypes.DWORD, wintypes.HWND,
+    ctypes.POINTER(wintypes.DWORD),
+)
+declare(kernel32.GetCurrentProcessId, wintypes.DWORD)
+# Not HRESULT: Windows 10 does not know the attribute, and that is no error for us
+declare(
+    dwmapi.DwmSetWindowAttribute, ctypes.c_long, wintypes.HWND, wintypes.DWORD,
+    wintypes.LPCVOID, wintypes.DWORD,
+)
+
+
+def corner() -> tuple:
+    """Where a window goes to sit by the notification area.
+
+    Gives the free part of the screen with the taskbar, as (left, top, right,
+    bottom) in pixels, and the corner of it nearest the icons, as two truths:
+    (at the right, at the bottom).
+    """
+    bar = APPBARDATA(cbSize=ctypes.sizeof(APPBARDATA))
+    found = shell32.SHAppBarMessage(ABM_GETTASKBARPOS, ctypes.byref(bar))
+    monitor = user32.MonitorFromRect(ctypes.byref(bar.rc), MONITOR_DEFAULTTOPRIMARY)
+    info = MONITORINFO(cbSize=ctypes.sizeof(MONITORINFO))
+    user32.GetMonitorInfoW(monitor, ctypes.byref(info))
+    work = info.rcWork
+    left, top, right, bottom = work.left, work.top, work.right, work.bottom
+    if not found:  # no taskbar, as when Explorer is not running
+        return (left, top, right, bottom), True, True
+    # A taskbar that hides itself leaves the work area whole, but covers it when it shows
+    edge = bar.uEdge
+    if edge == ABE_BOTTOM:
+        bottom = min(bottom, bar.rc.top)
+    elif edge == ABE_TOP:
+        top = max(top, bar.rc.bottom)
+    elif edge == ABE_LEFT:
+        left = max(left, bar.rc.right)
+    else:
+        right = min(right, bar.rc.left)
+    # The icons are at the right end of a taskbar along the screen, the bottom of one down it
+    return (left, top, right, bottom), edge != ABE_LEFT, edge != ABE_TOP
+
+
+def foreground() -> int:
+    """The window the user is working in."""
+    return user32.GetForegroundWindow() or 0
+
+
+def ours(hwnd: int) -> bool:
+    """Whether the window belongs to this program, as the list of a menu does."""
+    process = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process))
+    return process.value == kernel32.GetCurrentProcessId()
+
+
+def round_corners(hwnd: int):
+    """Give a window without a frame the rounded corners of Windows 11."""
+    preference = ctypes.c_int(DWMWCP_ROUND)
+    dwmapi.DwmSetWindowAttribute(
+        hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, ctypes.byref(preference),
+        ctypes.sizeof(preference),
+    )
+
 
 def show_running() -> bool:
     """Bring up the window of a copy that already runs; False if there is none."""
@@ -116,8 +202,9 @@ def show_running() -> bool:
 class Tray(threading.Thread):
     """An icon in the notification area, with a message loop of its own.
 
-    What the user asks for there is put in `clicks` as "show" or "quit", for the
-    owner to collect in its own thread. `ending` is called, in this thread, when
+    What the user asks for there is put in `clicks` as "panel" (a click on the
+    icon), "show" (the menu, or a second copy) or "quit", for the owner to collect
+    in its own thread. `ending` is called, in this thread, when
     Windows is about to end the session.
     """
 
@@ -161,8 +248,10 @@ class Tray(threading.Thread):
             user32.DispatchMessageW(message)
 
     def _handle(self, hwnd, message, wparam, lparam):
-        if message == WM_SHOW or (message == WM_TRAY and lparam == WM_LBUTTONUP):
+        if message == WM_SHOW:
             self.clicks.put("show")
+        elif message == WM_TRAY and lparam == WM_LBUTTONUP:
+            self.clicks.put("panel")
         elif message == WM_TRAY and lparam == WM_RBUTTONUP:
             self._menu()
         elif message == self._restarted:

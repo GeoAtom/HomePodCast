@@ -33,12 +33,18 @@ from pyatv.protocols.airplay.utils import (
     pct_to_dbfs,
 )
 from pyatv.protocols.raop.fifo import PacketFifo
+from pyatv.protocols.raop.parsers import MetadataType, get_metadata_types
 from pyatv.protocols.raop.packets import AudioPacketHeader, SyncPacket, TimingPacket
 from pyatv.protocols.raop.protocols import StreamContext, airplayv1, airplayv2
 from pyatv.protocols.raop.stream_client import AudioProtocol, ControlClient
 from pyatv.settings import AirPlayVersion
 from pyatv.support.http import decode_bplist_from_body, http_connect
+from pyatv.support.metadata import MediaMetadata
 from pyatv.support.rtsp import FRAMES_PER_PACKET, RtspSession
+
+from now_playing import NowPlaying
+from process_loopback import capture_stereo
+from windows_audio import LocalOutput, QUIET_GAIN
 
 RATE = 44100
 FPP = FRAMES_PER_PACKET
@@ -59,10 +65,10 @@ CAPTURE_MS = 40
 
 # Automatic buffer
 AUTO_START_MS = 60
-MIN_BUFFER_MS = 15
+MIN_BUFFER_MS = 35
 MAX_BUFFER_MS = 400
 GUARD_MS = 8
-HEADROOM_MS = 5  # added when growing so small increases do not cause another jump
+HEADROOM_MS = 5
 STATS_WINDOW = 120.0  # seconds of network history the buffer has to cover
 LOSS_MEMORY = 120.0  # seconds a lost packet keeps the buffer large enough to resend
 
@@ -298,6 +304,10 @@ class Capture(threading.Thread):
         self.ring = Ring(channels)
         self.channels = channels
         self.error = None
+        self.local_output = None
+        self.blocked = False
+        self._invalid = 0
+        self._settle = 0
         self._stop_event = threading.Event()
 
     def run(self):
@@ -305,14 +315,69 @@ class Capture(threading.Thread):
         try:
             sc = soundcard()
             warnings.simplefilter("ignore", sc.SoundcardRuntimeWarning)
-            mic = sc.get_microphone(self.source_id, include_loopback=True)
-            with mic.recorder(RATE, channels=self.channels, blocksize=RATE // 100) as rec:
-                while not self._stop_event.is_set():
-                    self.ring.write(rec.record(numframes=None))
+            # SoundCard's get_microphone can fuzzy-match names. Never substitute
+            # a recording device or a different output when a speaker disappears.
+            mic = next((m for m in sc.all_microphones(include_loopback=True)
+                        if m.isloopback and m.id == self.source_id), None)
+            if mic is None:
+                raise RuntimeError("The selected Windows output is no longer available")
+            self._record(mic)
         except Exception as ex:  # pylint: disable=broad-except
             self.error = ex
         finally:
             ctypes.windll.ole32.CoUninitialize()
+
+    def _receive(self, block, output):
+        if not len(block) or self.local_output is not output:
+            return
+        if output is None:
+            self.ring.write(block)
+            return
+        # Never apply the inverse gain to a normal-level packet, a stale
+        # session, a device transient or a packet from before a switch.
+        peak = float(np.max(np.abs(block)))
+        if not output.ready or output.changed.is_set():
+            self.ring.write(np.zeros_like(block))
+            return
+        if not np.isfinite(peak) or peak > 1.5 * QUIET_GAIN:
+            self._settle = RATE // 20
+            self._invalid += len(block)
+            self.blocked = self._invalid > RATE
+            self.ring.write(np.zeros_like(block))
+            return
+        self._invalid = 0
+        if self._settle > 0:
+            self._settle -= len(block)
+            self.ring.write(np.zeros_like(block))
+            return
+        self.blocked = False
+        restored = np.clip(block / QUIET_GAIN, -1.0, 1.0)
+        self.ring.write(restored * output.volume)
+
+    def _record(self, mic):
+        while not self._stop_event.is_set():
+            output = self.local_output
+            self.blocked = False
+            self._invalid = 0
+            self._settle = RATE // 10
+            if output:
+                if not output.ready:
+                    self._stop_event.wait(0.01)
+                    continue
+                if self.channels == 2:
+                    try:
+                        capture_stereo(
+                            self.source_id, RATE, lambda x: self._receive(x, output),
+                            self._stop_event, lambda: self.local_output is output,
+                        )
+                        continue
+                    except Exception:
+                        # Multiple outputs, an older Windows build, or an
+                        # unsupported format: stay on the selected endpoint.
+                        pass
+            with mic.recorder(RATE, channels=self.channels, blocksize=RATE // 100) as rec:
+                while not self._stop_event.is_set() and self.local_output is output:
+                    self._receive(rec.record(numframes=None), output)
 
     def stop(self):
         self._stop_event.set()
@@ -429,6 +494,8 @@ class Output:
         self.retry = RETRY_S  # wait before reconnecting, should it drop out
         self.first = True
         self.opened = False  # a session was set up, so there is one to tear down
+        self._track = None
+        self._metadata_task = None
 
     async def connect(self, timing_port: int, polite: bool = None):
         """Open the session. polite leaves a receiver alone that is in use.
@@ -534,7 +601,48 @@ class Output:
     async def set_volume(self, percent: float):
         await self.rtsp.set_parameter("volume", str(pct_to_dbfs(percent)))
 
+    def update_track(self, track):
+        """One outstanding request per speaker. A new connection starts empty."""
+        if self._metadata_task and not self._metadata_task.done():
+            return
+        if self._track == track:
+            return
+        previous, self._track = self._track, track
+        self._metadata_task = asyncio.create_task(self._publish(track, previous))
+
+    async def _publish(self, track, previous):
+        try:
+            props = self.conf.get_service(Protocol.RAOP).properties
+            supported = get_metadata_types(props) if "md" in props else (
+                MetadataType.Text | MetadataType.Artwork
+            )
+            pos = (self.ctx.rtsp_session, self.ctx.rtpseq, self.ctx.rtptime)
+            if MetadataType.Text in supported:
+                metadata = MediaMetadata(
+                    title=track.title if track else "",
+                    artist=track.artist if track else "",
+                    album=track.album if track else "",
+                )
+                await self.rtsp.set_metadata(*pos, metadata)
+            if MetadataType.Artwork in supported:
+                if track and track.artwork:
+                    await self.rtsp.set_artwork(*pos, track.artwork)
+                elif previous and previous.artwork:
+                    await self.rtsp.exchange(
+                        "SET_PARAMETER", content_type="image/none",
+                        headers={"Session": pos[0], "Content-Length": "0",
+                                 "RTP-Info": f"seq={pos[1]};rtptime={pos[2]}"},
+                        body=b"",
+                    )
+        except Exception:
+            # Artwork is optional. Do not interrupt audio or retry every packet.
+            pass
+
     async def close(self):
+        if self._metadata_task:
+            self._metadata_task.cancel()
+            await asyncio.gather(self._metadata_task, return_exceptions=True)
+            self._metadata_task = None
         if self.control:
             self.control.stop()
         if self.opened and self.alive:
@@ -562,11 +670,14 @@ class Engine:
         self.loop = asyncio.new_event_loop()
         threading.Thread(target=self._run_loop, daemon=True).start()
 
-        self.state = "idle"  # idle, connecting, streaming
+        self.state = "idle"  # idle, connecting, streaming, stopping
         self.error = None  # (code, detail) of what ended the last stream
         self.outputs = []
         self.capture = None
         self.pinger = None
+        self.now_playing = None
+        self._mute = None
+        self.mute_warning = None
         self.level = 0.0
         self.underruns = 0
         self.started_at = 0.0
@@ -583,13 +694,19 @@ class Engine:
         self.volume_sending = False
         self.reconnect = True
         self._task = None
+        self._starting = None
         self._rejoins = {}  # output index -> task reconnecting that receiver
 
     def _run_loop(self):
         # Default Windows timer granularity (15.6 ms) is coarser than one packet
         ctypes.windll.winmm.timeBeginPeriod(1)
-        asyncio.set_event_loop(self.loop)
-        self.loop.run_forever()
+        ctypes.windll.ole32.CoInitializeEx(None, 0)
+        try:
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_forever()
+        finally:
+            self._release_mute()
+            ctypes.windll.ole32.CoUninitialize()
 
     def _submit(self, coro):
         return asyncio.run_coroutine_threadsafe(coro, self.loop)
@@ -601,14 +718,15 @@ class Engine:
         return self._submit(self._scan(timeout))
 
     def start(self, confs, mode: str, source_id: str, src_channels: int, buffer_ms=None,
-              reconnect: bool = True):
+              reconnect: bool = True, homepod_only: bool = True, covers: bool = True):
         """Start streaming. confs are ordered like MODES[mode].
 
         buffer_ms is the network buffer; None lets the engine tune it. Without
         reconnect the stream ends as soon as one receiver is lost.
         """
         return self._submit(
-            self._start(confs, mode, source_id, src_channels, buffer_ms, reconnect)
+            self._start(confs, mode, source_id, src_channels, buffer_ms, reconnect,
+                        homepod_only, covers)
         )
 
     def stop(self):
@@ -621,11 +739,21 @@ class Engine:
     def set_volume(self, percent: float):
         return self._submit(self._set_volume(percent))
 
+    def set_homepod_only(self, enabled: bool):
+        return self._submit(self._set_homepod_only(enabled))
+
     def status(self) -> dict:
-        rtts = self.pinger.rtt.values() if self.pinger else []
+        pinger, mute, capture = self.pinger, self._mute, self.capture
+        rtts = pinger.rtt.values() if pinger else []
+        warning = self.mute_warning
+        if mute and mute.warning:
+            warning = mute.warning
+        elif mute and capture and capture.blocked:
+            warning = "muted_source"
         return {
             "state": self.state,
             "error": self.error,
+            "mute_warning": warning,
             "level": self.level,
             "underruns": self.underruns,
             "elapsed": time.monotonic() - self.started_at,
@@ -654,21 +782,30 @@ class Engine:
         confs = [c for c in confs if c.get_service(Protocol.RAOP)]
         return sorted(confs, key=lambda c: c.name)
 
-    async def _start(self, confs, mode, source_id, src_channels, buffer_ms, reconnect):
+    async def _start(self, confs, mode, source_id, src_channels, buffer_ms, reconnect,
+                     homepod_only=False, covers=False):
         if self.state != "idle":
             raise RuntimeError("already running")
         self.state, self.error = "connecting", None
         self.reconnect = reconnect
         self.underruns = 0
         self.volume = None
+        self.mute_warning = None
         self.timing.requests.clear()
         self.outputs = [Output(conf, self.clock) for conf in confs]
+        self._starting = asyncio.current_task()
+        connections = [asyncio.create_task(o.connect(self.timing.port)) for o in self.outputs]
         try:
-            await asyncio.gather(*(o.connect(self.timing.port) for o in self.outputs))
+            await asyncio.wait_for(asyncio.gather(*connections), CONNECT_TIMEOUT_S)
         except BaseException:
+            for task in connections:
+                task.cancel()
+            await asyncio.gather(*connections, return_exceptions=True)
             await self._close_outputs()
             self.state = "idle"
             raise
+        finally:
+            self._starting = None
 
         # All receivers share one timeline, so the slowest one sets the deadline
         self.deadline_ms = min(o.deadline_ms for o in self.outputs)
@@ -679,18 +816,60 @@ class Engine:
         self.send_late = Window(STATS_WINDOW)
 
         self.inject = {}
-        if source_id is not None:
-            self.capture = Capture(source_id, src_channels)
-            self.capture.start()
-        self.pinger = Pinger([o.address for o in self.outputs])
-        self.pinger.start()
-        self.started_at = time.monotonic()
-        self.state = "streaming"
-        self._task = asyncio.ensure_future(
-            self._pump(routing_matrix(mode, src_channels))
-        )
+        try:
+            matrix = routing_matrix(mode, src_channels)
+            if source_id is not None:
+                self.capture = Capture(source_id, src_channels)
+                await self._set_homepod_only(homepod_only)
+                self.capture.start()
+                if covers:
+                    self.now_playing = NowPlaying(source_id)
+                    self.now_playing.start()
+            self.pinger = Pinger([o.address for o in self.outputs])
+            self.pinger.start()
+            self.started_at = time.monotonic()
+            self.state = "streaming"
+            self._task = asyncio.create_task(self._pump(matrix))
+        except BaseException:
+            await self._stop()
+            raise
+
+    def _release_mute(self):
+        if self._mute:
+            guard, self._mute = self._mute, None
+            try:
+                guard.close()
+            except Exception:
+                self.mute_warning = "restore_failed"
+            finally:
+                if self.capture:
+                    self.capture.local_output = None
+
+    async def _set_homepod_only(self, enabled):
+        if not self.capture or self.state == "stopping":
+            return  # never mute for a test sound
+        self.mute_warning = None
+        if not enabled:
+            self._release_mute()
+        elif self._mute is None:
+            try:
+                self._mute = LocalOutput(self.capture.source_id)
+                self.capture.local_output = self._mute
+            except Exception:
+                self.mute_warning = "mute_failed"
 
     async def _stop(self):
+        self.state = "stopping"
+        # Exiting or updating during the handshake must not let a late success
+        # mute the PC after the window and tray have shut down.
+        starting = self._starting
+        if starting and starting is not asyncio.current_task():
+            starting.cancel()
+            await asyncio.gather(starting, return_exceptions=True)
+        self._release_mute()
+        if self.now_playing:
+            self.now_playing.stop()
+            self.now_playing = None
         task, self._task = self._task, None
         if task:
             task.cancel()
@@ -800,14 +979,20 @@ class Engine:
     def _adapt(self):
         """Pick the smallest buffer that covers what the network did recently."""
         rtts = self.pinger.rtt.values()
-        # A round trip bounds the one-way delay; without replies assume a busy link
-        slowest = max(rtts, default=15.0)
+        now = time.monotonic()
+        loss = any(o.control and now - o.control.last_resend < LOSS_MEMORY
+                   for o in self.outputs)
+        # One slow ICMP echo is not evidence of an audio dropout. Keep the
+        # second worst sample unless a receiver actually requested a resend.
+        if loss:
+            slowest = max(rtts, default=15.0)
+        else:
+            slowest = sorted(rtts)[-2] if len(rtts) >= 2 else 15.0
         typical = min(rtts, default=5.0)
         late = max(self.send_late.values(), default=0.0)
         need = GUARD_MS + late + slowest
 
-        now = time.monotonic()
-        if any(now - o.control.last_resend < LOSS_MEMORY for o in self.outputs):
+        if loss:
             # Packets do get lost: leave time for the receiver to notice (it needs
             # the next packet, 8 ms later), ask, and get the copy
             need = max(need, GUARD_MS + late + 8 + 2 * typical)
@@ -829,26 +1014,21 @@ class Engine:
             return int((self.deadline_ms - buffer_ms) * RATE / 1000)
 
         self.start_ts = self.head = clock.ts_now()
-        for out in outputs:
-            out.begin(self.start_ts, self.head)
         # A frame with nominal time T is sent at T + lag
         lag = lag_for(self.buffer_target)
         prefill = True
         fill_avg = float(TARGET_FILL)
         packets = 0
-        settled = False  # false while catching up after a jump
+        settled = False
         late_max = 0
         seconds = 0
         next_second = time.monotonic() + 1.0
 
         try:
+            for out in outputs:
+                out.begin(self.start_ts, self.head)
             while True:
                 target = lag_for(self.buffer_target)
-                if lag > target:
-                    # More buffer wanted: jump. The burst below closes the gap and
-                    # the capture buffer runs dry once, which is a short dropout.
-                    lag, settled = target, False
-
                 due = clock.ts_now() - lag - self.head
                 if due > 2 * RATE:  # stalled for seconds, skip instead of bursting
                     skip = due // FPP * FPP
@@ -862,12 +1042,13 @@ class Engine:
 
                 count = min(due // FPP + 1, 25) if due >= 0 else 0
                 for _ in range(count):
-                    shrink = 0
-                    if lag < target:
-                        # Less buffer wanted: glide there by squeezing one frame
-                        # out of every packet (0.3 %, inaudible)
-                        lag += 1
-                        shrink = 1
+                    # Move the send time AND the amount of input consumed by
+                    # the same number of frames. A jump would empty the 30 ms
+                    # capture ring and insert silence on every speaker at once.
+                    # Build extra headroom faster when more than 25 ms short.
+                    step = 2 if lag - target > RATE // 40 else 1
+                    shrink = max(-step, min(1, target - lag))
+                    lag += shrink
 
                     block = None
                     avail = ring.n
@@ -942,6 +1123,11 @@ class Engine:
                     self.buffer_ms = self.deadline_ms - lag * 1000 / RATE
                     if self.auto:
                         self._adapt()
+                    if self.now_playing:
+                        track = self.now_playing.track
+                        for out in outputs:
+                            if out.online:
+                                out.update_track(track)
                     if seconds % 2 == 0:
                         for index, out in enumerate(outputs):
                             if not out.online:

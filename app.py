@@ -19,9 +19,10 @@ import customtkinter as ctk
 
 import engine as eng
 import tray
+from windows_audio import restore_interrupted
 
 APP_NAME = "HomePod Cast"
-VERSION = "1.2.3"
+VERSION = "1.3.0"
 CONFIG_PATH = os.path.join(os.environ.get("APPDATA", "."), "HomePodCast", "config.json")
 RELEASES = "https://github.com/GeoAtom/HomePodCast/releases/latest"
 DOWNLOADS = "https://github.com/GeoAtom/HomePodCast/releases/download/"
@@ -43,6 +44,9 @@ FONTS = {"zh": "Microsoft YaHei UI", "en": "Segoe UI"}
 WIDTH = 340
 PAD = 20
 LABEL = 56
+# The quick settings the tray icon opens, and their gap to the screen's corner
+PANEL = 300
+MARGIN = 12
 
 # (light, dark)
 SURFACE = ("#f5f5f7", "#1c1c1e")
@@ -71,6 +75,12 @@ STRINGS = {
         "role_RR": "右后",
         "choose": "选择 HomePod",
         "volume": "音量",
+        "output": "输出",
+        "homepod_only": "仅 HomePod 播放",
+        "mute_failed": "无法单独调节应用声音。请关闭“仅 HomePod 播放”或切换输出设备。",
+        "muted_source": "此设备无法分离本机声音。请关闭“仅 HomePod 播放”或切换输出设备。",
+        "restore_failed": "部分应用的声道音量未能恢复，请重新打开 HomePod Cast。",
+        "resume_wait": "未找到上次的音源或音箱，未自动串流。",
         "start": "开始串流",
         "stop": "停止",
         "settings": "设置",
@@ -91,7 +101,7 @@ STRINGS = {
         "update_hint": "有新版本 {latest}",
         "tray_show": "显示窗口",
         "tray_quit": "退出",
-        "tray_hint": "窗口收到了这里，程序还在运行。右键点图标可以退出。",
+        "tray_hint": "窗口收到了这里，程序还在运行。点图标打开快速设置，右键点图标可以退出。",
         "scanning": "正在扫描局域网…",
         "found": "找到 {count} 台 AirPlay 音箱",
         "none_found": "没有找到 AirPlay 音箱",
@@ -128,6 +138,12 @@ STRINGS = {
         "role_RR": "Rear R",
         "choose": "Choose a HomePod",
         "volume": "Volume",
+        "output": "Output",
+        "homepod_only": "Play on HomePod only",
+        "mute_failed": "Cannot adjust application audio. Turn off HomePod only or change the output.",
+        "muted_source": "Cannot isolate this output. Turn off HomePod only or choose another device.",
+        "restore_failed": "Some app volume levels could not be restored. Reopen HomePod Cast.",
+        "resume_wait": "Saved output or speaker unavailable. Autoplay paused.",
         "start": "Start streaming",
         "stop": "Stop",
         "settings": "Settings",
@@ -148,8 +164,8 @@ STRINGS = {
         "update_hint": "Version {latest} is out",
         "tray_show": "Show window",
         "tray_quit": "Quit",
-        "tray_hint": "The window went here and the app keeps running. Right-click the "
-        "icon to quit.",
+        "tray_hint": "The window went here and the app keeps running. Click the icon for "
+        "quick settings, right-click it to quit.",
         "scanning": "Scanning the network…",
         "found": "Found {count} AirPlay speaker(s)",
         "none_found": "No AirPlay speakers found",
@@ -203,6 +219,22 @@ def save_config(config: dict):
         pass
 
 
+def saved_route(config):
+    """Keep the last successful route separate from unconfirmed UI choices."""
+    if "last_route" in config:
+        return config["last_route"] or {}
+    # Older versions stored just the selection. Only exact IDs can resume it.
+    return {key: config.get(key) for key in ("mode", "source", "roles")}
+
+
+def route_matches(route, mode, source_id, chosen):
+    if not source_id or route.get("source") != source_id or route.get("mode") != mode:
+        return False
+    roles = route.get("roles") or {}
+    ids = [roles.get(role) for role in eng.MODES[mode]]
+    return all(ids) and len(set(ids)) == len(ids) and ids == chosen
+
+
 def launch_command() -> str:
     """Command line that starts this program streaming, out of the way."""
     if getattr(sys, "frozen", False):
@@ -225,7 +257,7 @@ def startup_command():
 
 def set_startup(enabled: bool):
     try:
-        with winreg.OpenKey(
+        with winreg.CreateKeyEx(
             winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE
         ) as key:
             if enabled:
@@ -234,6 +266,17 @@ def set_startup(enabled: bool):
                 winreg.DeleteValue(key, RUN_NAME)
     except OSError:
         pass
+    return startup_command() is not None
+
+
+def initialize_startup(first_run: bool):
+    """Register once. A missing entry on later launches means the user opted out."""
+    current = startup_command()
+    if current is None:
+        if first_run:
+            set_startup(True)
+    elif getattr(sys, "frozen", False) and current != launch_command():
+        set_startup(True)  # Follow a moved exe only when startup was already on.
 
 
 def newer_release():
@@ -337,6 +380,7 @@ class App:
             self.lang = system_language()
         self.engine = eng.Engine()
         self.sources = eng.list_sources()
+        restore_interrupted(self.sources)
         self.confs = {}  # menu label -> device configuration
         self.pending = []  # (future, callback) resolved on the GUI thread
         self.running = False  # start requested
@@ -353,8 +397,7 @@ class App:
         # --autostart: begin streaming with the saved setup once devices are found.
         # Counts the scans that may still be spent on finding them.
         self.autostart = AUTOSTART_SCANS if "--autostart" in sys.argv else 0
-        if getattr(sys, "frozen", False) and startup_command() not in (None, launch_command()):
-            set_startup(True)  # the exe has been moved since
+        self.last_route = saved_route(self.config)
 
         ctk.set_appearance_mode("system")
         self.root = root = ctk.CTk(fg_color=SURFACE)
@@ -373,22 +416,27 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.hide)
         self.tray = tray.Tray(APP_NAME, icon, self.stop_now)
         self.hinted = self.config.get("hinted") is True  # told where the window went
+        self.panel = None  # the quick settings, made when first opened
+        self.panel_closed = 0.0  # when they went away
 
-        self.mode = self.config.get("mode", "mono")
+        initial = self.last_route if self.autostart else self.config
+        self.mode = initial.get("mode", "mono")
         if self.mode not in eng.MODES:
             self.mode = "mono"
         self.source_index = next(
-            (i for i, s in enumerate(self.sources) if s[0] == self.config.get("source")), 0
+            (i for i, s in enumerate(self.sources) if s[0] == initial.get("source")), 0
         )
         saved_buffer = self.config.get("buffer")
         self.buffer = saved_buffer if saved_buffer in BUFFERS else None
         self.reconnect = self.config.get("reconnect") is not False
+        self.homepod_only = self.config.get("homepod_only") is not False
+        # Share artwork automatically, respecting an earlier explicit opt-out.
+        self.covers = self.config.get("covers") is not False
         self.volume = tk.DoubleVar(value=30)
         self.status_text = ("scanning", {}, "")
         self.body = None
         first_run = not self.config
-        if first_run:
-            set_startup(True)  # the default, from then on the switch decides
+        initialize_startup(first_run)
         self.build()
         self.place()
         if first_run:
@@ -436,11 +484,8 @@ class App:
         top = ctk.CTkFrame(body, fg_color="transparent")
         top.pack()
         self.mode_labels = {self.tr(f"mode_{key}"): key for key in eng.MODES}
-        self.mode_box = ctk.CTkSegmentedButton(
-            top, values=list(self.mode_labels), command=self.set_mode, font=self.font,
-            width=WIDTH - 40, height=34, dynamic_resizing=False, corner_radius=9,
-            fg_color=FIELD, unselected_color=FIELD, unselected_hover_color=FIELD_HOVER,
-            selected_color=SELECTED, selected_hover_color=SELECTED, text_color=TEXT,
+        self.mode_box = self.segmented(
+            top, list(self.mode_labels), self.set_mode, WIDTH - 40, 34, 9
         )
         self.mode_box.set(self.tr(f"mode_{self.mode}"))
         self.mode_box.pack(side="left")
@@ -501,6 +546,12 @@ class App:
         self.source_box.set(self.source_labels[self.source_index])
         self.source_box.pack(side="left")
 
+        row = self.setting_row(self.tr("output"))
+        self.homepod_box = self.switch(
+            row, self.tr("homepod_only"), self.homepod_only, self.set_homepod_only
+        )
+        self.homepod_box.pack(side="left")
+
         row = self.setting_row(self.tr("buffer"))
         self.buffer_labels = [self.tr("auto") if ms is None else f"{ms} ms" for ms in BUFFERS]
         self.buffer_box = self.menu(row, self.buffer_labels, self.set_buffer, WIDTH - LABEL)
@@ -508,11 +559,8 @@ class App:
         self.buffer_box.pack(side="left")
 
         row = self.setting_row(self.tr("language"))
-        self.language_box = ctk.CTkSegmentedButton(
-            row, values=list(LANGUAGES.values()), command=self.set_language, font=self.font,
-            width=WIDTH - LABEL, height=30, dynamic_resizing=False, corner_radius=8,
-            fg_color=FIELD, unselected_color=FIELD, unselected_hover_color=FIELD_HOVER,
-            selected_color=SELECTED, selected_hover_color=SELECTED, text_color=TEXT,
+        self.language_box = self.segmented(
+            row, list(LANGUAGES.values()), self.set_language, WIDTH - LABEL, 30, 8
         )
         self.language_box.set(LANGUAGES[self.lang])
         self.language_box.pack(side="left")
@@ -524,9 +572,10 @@ class App:
         self.reconnect_box.pack(side="left")
 
         row = self.setting_row(self.tr("startup"))
-        self.switch(
-            row, self.tr("startup_on"), startup_command() is not None, set_startup
-        ).pack(side="left")
+        self.startup_box = self.switch(
+            row, self.tr("startup_on"), startup_command() is not None, self.set_startup
+        )
+        self.startup_box.pack(side="left")
 
         row = self.setting_row(self.tr("version"))
         holder = ctk.CTkFrame(row, width=WIDTH - LABEL, height=26, fg_color="transparent")
@@ -550,6 +599,9 @@ class App:
         self.place_settings()
         self.set_status(*self.status_text)
         self.set_controls(not self.running)
+        if self.panel:
+            self.panel.destroy()  # made again in the new language when next opened
+            self.panel = None
 
     def label(self, parent, text):
         return ctk.CTkLabel(
@@ -561,6 +613,14 @@ class App:
             parent, text=glyph, command=command, width=34, height=34, corner_radius=9,
             font=self.symbol, fg_color=FIELD, hover_color=FIELD_HOVER, text_color=TEXT,
             text_color_disabled=FAINT,
+        )
+
+    def segmented(self, parent, values, command, width, height, radius):
+        return ctk.CTkSegmentedButton(
+            parent, values=values, command=command, font=self.font, width=width,
+            height=height, dynamic_resizing=False, corner_radius=radius, fg_color=FIELD,
+            unselected_color=FIELD, unselected_hover_color=FIELD_HOVER,
+            selected_color=SELECTED, selected_hover_color=SELECTED, text_color=TEXT,
         )
 
     def menu(self, parent, values, command, width):
@@ -598,7 +658,7 @@ class App:
             row.pack(pady=3)
             self.label(row, self.tr(f"role_{role}")).pack(side="left")
             var = tk.StringVar(value=self.tr("choose"))
-            box = self.menu(row, [], None, WIDTH - LABEL - 42 - 18)
+            box = self.menu(row, [], self.picked_speaker, WIDTH - LABEL - 42 - 18)
             box.configure(variable=var)
             box.pack(side="left")
             test = self.icon_button(row, "♪", lambda role=role: self.test(role))
@@ -612,17 +672,18 @@ class App:
                 test.configure(state="disabled")
         self.fill_roles()
 
-    def fill_roles(self):
+    def fill_roles(self, previous=None):
         """Offer the scanned devices and restore the saved assignment."""
         labels = list(self.confs)
-        saved = self.config.get("roles", {})
+        saved = (self.last_route if self.autostart else self.config).get("roles") or {}
         for role, box in self.role_boxes.items():
             box.configure(values=labels)
             var = self.role_vars[role]
-            if var.get() not in self.confs:
-                match = [l for l, c in self.confs.items() if c.identifier == saved.get(role)]
-                var.set(match[0] if match else self.tr("choose"))
-        if len(labels) == 1 and len(self.role_vars) == 1:
+            wanted = (previous or {}).get(role) or saved.get(role)
+            matches = [l for l, c in self.confs.items() if wanted and c.identifier == wanted]
+            var.set(matches[0] if len(matches) == 1 else self.tr("choose"))
+        if (not self.autostart and len(labels) == 1 and self.mode == "mono"
+                and not saved.get("mono") and not previous):
             self.role_vars["mono"].set(labels[0])
 
     def show_version(self):
@@ -700,6 +761,9 @@ class App:
             "source": self.sources[self.source_index][0],
             "buffer": self.buffer,
             "reconnect": self.reconnect,
+            "homepod_only": self.homepod_only,
+            "covers": self.covers,
+            "last_route": self.last_route,
             "roles": roles,
             "hinted": self.hinted,
         }
@@ -707,12 +771,14 @@ class App:
     # --- choices ----------------------------------------------------------------
 
     def set_mode(self, label):
+        self.autostart = 0
         self.remember()
         self.mode = self.mode_labels[label]
         self.build_roles()
         self.set_status(*self.status_text)
 
     def set_source(self, label):
+        self.autostart = 0
         self.source_index = self.source_labels.index(label)
         self.set_status(*self.status_text)
 
@@ -721,6 +787,25 @@ class App:
 
     def set_reconnect(self, enabled):
         self.reconnect = enabled
+
+    def set_startup(self, enabled):
+        # Show the actual registration if Windows refused the change.
+        actual = set_startup(enabled)
+        if actual != enabled:
+            if actual:
+                self.startup_box.select()
+            else:
+                self.startup_box.deselect()
+
+    def picked_speaker(self, _):
+        self.autostart = 0
+
+    def set_homepod_only(self, enabled):
+        self.homepod_only = enabled
+        self.config["homepod_only"] = enabled
+        save_config(self.config)
+        if self.streaming:
+            self.engine.set_homepod_only(enabled)
 
     def set_language(self, label):
         self.remember()
@@ -741,29 +826,37 @@ class App:
         self.pending.append((self.engine.scan(), self.scanned))
 
     def scanned(self, confs, error):
-        if not self.running:
-            self.scan_button.configure(state="normal")
+        if self.running:
+            return  # a scan started before the user pressed Start
+        self.scan_button.configure(state="normal")
         if error:
             self.set_status("scan_failed", {"error": error})
             if self.autostart and not self.running:
                 self.retry_autostart()
             return
+        previous = {
+            role: self.confs[var.get()].identifier for role, var in self.role_vars.items()
+            if var.get() in self.confs
+        }
         names = [c.name for c in confs]
         self.confs = {
             # Two speakers may share a name; the address tells them apart
             (c.name if names.count(c.name) == 1 else f"{c.name} ({c.address})"): c
             for c in confs
         }
-        self.fill_roles()
+        self.fill_roles(None if self.autostart else previous)
         if confs:
             self.set_status("found", {"count": len(confs)})
         else:
             self.set_status("none_found")
         if self.autostart and not self.running:
             chosen = [self.role_vars[role].get() for role in eng.MODES[self.mode]]
-            if all(label in self.confs for label in chosen):
+            ids = [self.confs[label].identifier if label in self.confs else None
+                   for label in chosen]
+            if route_matches(self.last_route, self.mode, self.sources[self.source_index][0], ids):
                 self.toggle()
             else:
+                self.set_status("resume_wait")
                 self.retry_autostart()
 
     def retry_autostart(self):
@@ -838,6 +931,7 @@ class App:
         self.root.destroy()
 
     def test(self, role):
+        self.autostart = 0
         """Play a test sound on the speaker picked for this channel."""
         label = self.role_vars[role].get()
         if label not in self.confs or (self.running and not self.streaming):
@@ -869,6 +963,8 @@ class App:
 
     def toggle(self):
         self.autostart = 0
+        if self.testing or (self.running and not self.streaming):
+            return
         if self.running:
             self.start_button.configure(state="disabled")
             self.pending.append((self.engine.stop(), lambda *_: self.stopped("stopped")))
@@ -888,6 +984,7 @@ class App:
         confs = [self.confs[label] for label in chosen]
 
         self.running = True
+        self.homepod_box.configure(state="disabled")
         self.volume_synced = False
         self.set_controls(False)
         self.start_button.configure(state="disabled")
@@ -895,11 +992,13 @@ class App:
         for dot in self.role_dots.values():
             dot.configure(text_color=AMBER)
         future = self.engine.start(
-            confs, self.mode, source_id, channels, self.buffer, self.reconnect
+            confs, self.mode, source_id, channels, self.buffer, self.reconnect,
+            self.homepod_only, self.covers,
         )
         self.pending.append((future, self.started))
 
     def started(self, _, error):
+        self.homepod_box.configure(state="normal")
         self.start_button.configure(state="normal")
         if error:
             reason = f"{type(error).__name__} {error}".lower()
@@ -909,12 +1008,21 @@ class App:
             )
             return
         self.streaming = True
+        self.last_route = {
+            "mode": self.mode,
+            "source": self.sources[self.source_index][0],
+            "roles": {r: self.confs[v.get()].identifier for r, v in self.role_vars.items()},
+        }
+        self.config["last_route"] = self.last_route
+        save_config(self.config)
         self.start_button.configure(
             text=self.tr("stop"), fg_color=FIELD, hover_color=FIELD_HOVER, text_color=TEXT
         )
 
     def stopped(self, key: str, values: dict = None, extra: str = ""):
         self.running = self.streaming = False
+        if self.engine.status()["mute_warning"] == "restore_failed":
+            extra += "\n" + self.tr("restore_failed")
         self.set_controls(True)
         self.start_button.configure(
             state="normal", text=self.tr("start"), fg_color=ACCENT, hover_color=ACCENT_HOVER,
@@ -934,14 +1042,15 @@ class App:
             self.engine.set_volume(self.volume.get())
 
     def sync_volume(self, outputs):
-        """Show the receivers' volume; level several receivers to the quietest one."""
+        """Do not propagate one muted receiver's volume to every other speaker."""
         self.volume_synced = True
         volumes = [o["volume"] for o in outputs if o["volume"] is not None]
         if not volumes:
             return
-        self.volume.set(min(volumes))
+        audible = [level for level in volumes if level > 0]
+        self.volume.set(min(audible, default=0))
         self.show_volume()
-        if len(outputs) > 1:
+        if len(outputs) > 1 and len(audible) == len(outputs):
             self.apply_volume()
 
     def hide(self):
@@ -954,9 +1063,169 @@ class App:
             self.tray.notify(APP_NAME, self.tr("tray_hint"))
 
     def show(self):
+        self.hide_panel()
         self.root.deiconify()
         self.root.lift()
         self.root.focus_force()
+
+    # --- quick settings, from the tray icon -----------------------------------------
+
+    def build_panel(self):
+        """A small window by the tray with what is changed most: speakers, volume, start.
+
+        Its controls share their variables and actions with the window's, and take
+        their look from them, so the two never disagree.
+        """
+        self.panel = panel = tk.Toplevel(self.root)
+        panel.withdraw()
+        panel.overrideredirect(True)  # no frame, and no button on the taskbar
+        panel.attributes("-topmost", True)
+        panel.bind("<Escape>", lambda _: self.hide_panel())
+        frame = ctk.CTkFrame(panel, fg_color=SURFACE, corner_radius=0)
+        frame.pack()
+        body = ctk.CTkFrame(frame, fg_color="transparent")
+        body.pack(padx=16, pady=(16, 8))
+
+        self.panel_mode = self.segmented(
+            body, list(self.mode_labels), self.pick_mode, PANEL, 30, 8
+        )
+        self.panel_mode.pack()
+        self.panel_roles = ctk.CTkFrame(body, fg_color="transparent")
+        self.panel_roles.pack(pady=(8, 0))
+        self.panel_layout = None  # what the speaker pickers were made for
+
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.pack(pady=(6, 0))
+        self.label(row, self.tr("volume")).pack(side="left")
+        self.panel_volume = VolumeSlider(
+            row, from_=0, to=100, variable=self.volume, width=PANEL - LABEL - 40,
+            height=16, fg_color=FIELD, command=lambda _: self.move_volume(),
+        )
+        self.panel_volume.pack(side="left")
+        self.panel_volume_text = ctk.CTkLabel(
+            row, width=40, anchor="e", font=self.font, text_color=MUTED
+        )
+        self.panel_volume_text.pack(side="left")
+
+        self.panel_start = ctk.CTkButton(
+            body, command=self.toggle, width=PANEL, height=40, corner_radius=10,
+            font=self.bold, text_color_disabled=MUTED,
+        )
+        self.panel_start.pack(pady=(12, 8))
+        self.panel_level = ctk.CTkProgressBar(
+            body, width=PANEL, height=4, fg_color=FIELD, corner_radius=2
+        )
+        self.panel_level.pack()
+        self.panel_status = ctk.CTkLabel(
+            body, width=PANEL, height=56, anchor="nw", justify="left", wraplength=PANEL,
+            font=self.small, text_color=MUTED,
+        )
+        self.panel_status.pack(pady=(8, 0))
+        ctk.CTkButton(
+            body, text=f"{self.tr('tray_show')}  ›", command=self.show, width=PANEL,
+            height=26, anchor="w", font=self.small, fg_color="transparent",
+            hover_color=FIELD, text_color=MUTED,
+        ).pack()
+
+    def build_panel_roles(self):
+        """The speaker pickers, for the layout and the speakers there are now."""
+        for child in self.panel_roles.winfo_children():
+            child.destroy()
+        self.panel_boxes, self.panel_dots = {}, {}
+        for role, var in self.role_vars.items():
+            row = ctk.CTkFrame(self.panel_roles, fg_color="transparent")
+            row.pack(pady=3)
+            self.label(row, self.tr(f"role_{role}")).pack(side="left")
+            box = self.menu(row, list(self.confs), self.picked_speaker, PANEL - LABEL - 18)
+            box.configure(variable=var)
+            box.pack(side="left")
+            dot = ctk.CTkLabel(row, text="●", width=18, anchor="e",
+                               font=ctk.CTkFont("Segoe UI", 11))
+            dot.pack(side="left")
+            self.panel_boxes[role], self.panel_dots[role] = box, dot
+        self.panel_layout = (self.role_vars, list(self.confs))
+
+    def pick_mode(self, label):
+        self.mode_box.set(label)
+        self.set_mode(label)
+
+    def panel_open(self) -> bool:
+        return bool(self.panel) and self.panel.winfo_viewable()
+
+    def toggle_panel(self):
+        if self.panel_open():
+            self.hide_panel()
+        # A click on the icon takes the focus away first, which has closed them already
+        elif time.monotonic() - self.panel_closed > 0.5:
+            self.open_panel()
+
+    def open_panel(self):
+        if not self.panel:
+            self.build_panel()
+        self.refresh_panel()
+        self.place_panel()
+        panel = self.panel
+        panel.deiconify()
+        panel.lift()
+        panel.focus_force()
+        panel.update_idletasks()
+        self.panel_hwnd = int(panel.wm_frame(), 16)
+        tray.round_corners(self.panel_hwnd)
+        self.panel_focused = False  # until Windows has put them in front
+
+    def place_panel(self):
+        """Size the panel to its content, in the corner of the screen by the tray."""
+        panel = self.panel
+        panel.update_idletasks()
+        (left, top, right, bottom), at_right, at_bottom = tray.corner()
+        width, height = panel.winfo_reqwidth(), panel.winfo_reqheight()
+        x = right - MARGIN - width if at_right else left + MARGIN
+        y = bottom - MARGIN - height if at_bottom else top + MARGIN
+        panel.geometry(f"{width}x{height}+{x}+{y}")
+
+    def hide_panel(self):
+        if self.panel_open():
+            self.panel.withdraw()
+            self.panel_closed = time.monotonic()
+
+    def watch_panel(self):
+        """Close the panel once the user turns to another window, as a flyout does."""
+        front = tray.foreground()
+        if front == self.panel_hwnd:
+            self.panel_focused = True
+        elif self.panel_focused and (
+            not tray.ours(front) or front == int(self.root.wm_frame(), 16)
+        ):
+            self.hide_panel()
+
+    def refresh_panel(self):
+        """Give the panel's controls the state and look of the window's."""
+        if self.panel_layout != (self.role_vars, list(self.confs)):
+            self.build_panel_roles()
+            if self.panel_open():
+                self.place_panel()  # another layout has another number of speakers
+        pairs = [
+            (self.mode_box, self.panel_mode, ["state"]),
+            (self.volume_scale, self.panel_volume,
+             ["state", "button_color", "button_hover_color", "progress_color"]),
+            (self.volume_text, self.panel_volume_text, ["text"]),
+            (self.start_button, self.panel_start,
+             ["text", "state", "fg_color", "hover_color", "text_color"]),
+            (self.level, self.panel_level, ["progress_color"]),
+            (self.status, self.panel_status, ["text"]),
+        ]
+        for role, box in self.panel_boxes.items():
+            pairs.append((self.role_boxes[role], box, ["state"]))
+            pairs.append((self.role_dots[role], self.panel_dots[role], ["text_color"]))
+        for source, target, keys in pairs:
+            # Only what changed: setting anything redraws the widget
+            changes = {k: source.cget(k) for k in keys if source.cget(k) != target.cget(k)}
+            if changes:
+                target.configure(**changes)
+        if self.panel_mode.get() != self.mode_box.get():
+            self.panel_mode.set(self.mode_box.get())
+        if self.panel_level.get() != self.level.get():
+            self.panel_level.set(self.level.get())
 
     def stop_now(self):
         """End the stream and wait for it, so the speakers are let go."""
@@ -974,14 +1243,20 @@ class App:
 
     def tick(self):
         while not self.tray.clicks.empty():
-            if self.tray.clicks.get() == "quit":
+            click = self.tray.clicks.get()
+            if click == "quit":
                 self.quit()
                 return
-            self.show()
+            if click == "panel":
+                self.toggle_panel()
+            else:
+                self.show()
 
         for item in [p for p in self.pending if p[0].done()]:
             self.pending.remove(item)
             future, callback = item
+            if future.cancelled():
+                continue
             error = future.exception()
             callback(None if error else future.result(), error)
 
@@ -1015,6 +1290,8 @@ class App:
                 self.set_status("waiting", {"names": ", ".join(busy)})
             elif silent:
                 self.set_status("firewall_hint", {"names": ", ".join(silent)})
+            elif st["mute_warning"]:
+                self.set_status(st["mute_warning"])
             else:
                 self.set_status(
                     "streaming_auto" if st["auto"] else "streaming",
@@ -1024,10 +1301,18 @@ class App:
             code, detail = st["error"]
             self.stopped("interrupted", {"error": self.tr(f"err_{code}", detail=detail)})
 
+        if self.panel_open():
+            self.watch_panel()
+        if self.panel_open():
+            self.refresh_panel()
         self.root.after(100, self.tick)
 
     def run(self):
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            if self.engine.state not in ("idle", "stopping"):
+                self.stop_now()
 
 
 if __name__ == "__main__":
